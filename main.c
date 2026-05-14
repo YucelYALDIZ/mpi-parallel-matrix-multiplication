@@ -3,7 +3,6 @@
 #include <string.h>
 #include <mpi.h>
 
-
 int read_matrix(const char *filename, int *N_out, double **mat_out)
 {
     FILE *fp = fopen(filename, "r");
@@ -13,8 +12,16 @@ int read_matrix(const char *filename, int *N_out, double **mat_out)
     }
 
     int N;
-    if (fscanf(fp, "%d", &N) != 1) {
-        fprintf(stderr, "[HATA] N okunamadi: %s\n", filename);
+    char buffer[1024];
+
+    if (fgets(buffer, sizeof(buffer), fp) == NULL) {
+        fprintf(stderr, "[HATA] N okunamadi veya dosya bos: %s\n", filename);
+        fclose(fp);
+        return -1;
+    }
+    
+    if (sscanf(buffer, "%d", &N) != 1) {
+        fprintf(stderr, "[HATA] Ilk satirdan N degeri okunamadi: %s\n", filename);
         fclose(fp);
         return -1;
     }
@@ -27,7 +34,7 @@ int read_matrix(const char *filename, int *N_out, double **mat_out)
     }
 
     for (int i = 0; i < N * N; i++) {
-        if (fscanf(fp, "%lf", &mat[i]) != 1) {
+        if (fscanf(fp, "%lf,", &mat[i]) != 1) {
             fprintf(stderr, "[HATA] Matris verisi eksik: %s\n", filename);
             free(mat);
             fclose(fp);
@@ -41,7 +48,6 @@ int read_matrix(const char *filename, int *N_out, double **mat_out)
     return 0;
 }
 
-
 int main(int argc, char *argv[])
 {
     int rank, size;
@@ -50,10 +56,9 @@ int main(int argc, char *argv[])
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);   
     MPI_Comm_size(MPI_COMM_WORLD, &size);   
 
-   
     if (argc < 3) {
         if (rank == 0)
-            fprintf(stderr, "Kullanim: mpirun -np <P> ./matmul <a.txt> <b.txt>\n");
+            fprintf(stderr, "Kullanim: mpirun -np <P> ./matmul <a.csv> <b.csv>\n");
         MPI_Finalize();
         return 1;
     }
@@ -61,7 +66,6 @@ int main(int argc, char *argv[])
     int    N = 0;
     double *A = NULL, *B = NULL, *C = NULL;
 
-    
     if (rank == 0) {
         int Na, Nb;
         if (read_matrix(argv[1], &Na, &A) != 0) { MPI_Abort(MPI_COMM_WORLD, 1); }
@@ -72,14 +76,6 @@ int main(int argc, char *argv[])
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
         N = Na;
-
-        if (N % size != 0) {
-            fprintf(stderr,
-                "[HATA] N=%d, process sayisi=%d ile tam bolunmuyor.\n"
-                "       Lutfen N'yi %d'nin kati olacak sekilde secin.\n",
-                N, size, size);
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
 
         C = (double *)calloc(N * N, sizeof(double));
         if (!C) { fprintf(stderr, "[HATA] C icin bellek yok.\n"); MPI_Abort(MPI_COMM_WORLD, 1); }
@@ -92,21 +88,38 @@ int main(int argc, char *argv[])
 
     MPI_Bcast(B, N * N, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
-   
-    int rows_per_proc = N / size;  
+    int *sendcounts = (int *)malloc(size * sizeof(int));
+    int *displs = (int *)malloc(size * sizeof(int));
+    
+    int ram = N % size;          
+    int base_rows = N / size;   
+    int sum = 0;
+    
+    for (int i = 0; i < size; i++) {
+        int rows = base_rows + (i < ram ? 1 : 0);
+        sendcounts[i] = rows * N; 
+        displs[i] = sum;          
+        sum += sendcounts[i];
+    }
 
-    double *local_A = (double *)malloc(rows_per_proc * N * sizeof(double));
-    double *local_C = (double *)calloc(rows_per_proc * N, sizeof(double));
+    int local_rows = sendcounts[rank] / N; 
+
+   
+    
+    
+
+    double *local_A = (double *)malloc(local_rows * N * sizeof(double));
+    double *local_C = (double *)calloc(local_rows * N, sizeof(double));
 
     double t_start = MPI_Wtime();
 
-    MPI_Scatter(
-        A, rows_per_proc * N, MPI_DOUBLE,   
-        local_A, rows_per_proc * N, MPI_DOUBLE, 
+    MPI_Scatterv(
+        A, sendcounts, displs, MPI_DOUBLE,   
+        local_A, sendcounts[rank], MPI_DOUBLE, 
         0, MPI_COMM_WORLD
     );
 
-    for (int i = 0; i < rows_per_proc; i++) {
+    for (int i = 0; i < local_rows; i++) {
         for (int k = 0; k < N; k++) {
             double a_ik = local_A[i * N + k];
             if (a_ik == 0.0) continue;        
@@ -115,11 +128,10 @@ int main(int argc, char *argv[])
             }
         }
     }
-
     
-    MPI_Gather(
-        local_C, rows_per_proc * N, MPI_DOUBLE,  
-        C,       rows_per_proc * N, MPI_DOUBLE,  
+    MPI_Gatherv(
+        local_C, sendcounts[rank], MPI_DOUBLE,  
+        C, sendcounts, displs, MPI_DOUBLE,  
         0, MPI_COMM_WORLD
     );
 
@@ -127,25 +139,21 @@ int main(int argc, char *argv[])
     double t_parallel = t_end - t_start;   
 
     if (rank == 0) {
-        printf("N = %d, Processes = %d\n", N, size);
+        
+        printf("N = %d, Toplam Process = %d\n", N, size);
         printf("Paralel sure (Tp) = %.6f saniye\n", t_parallel);
-
-        if (N <= 8) {
-            printf("\nSonuc matrisi C = A x B:\n");
-            for (int i = 0; i < N; i++) {
-                for (int j = 0; j < N; j++)
-                    printf("%8.2f ", C[i * N + j]);
-                printf("\n");
-            }
-        }
-
+       
         free(A);
         free(C);
     }
-
+        printf("Rank %d: %d \n  ", rank, local_rows );
+        
+     
     free(B);
     free(local_A);
     free(local_C);
+    free(sendcounts);
+    free(displs);
 
     MPI_Finalize();
     return 0;
